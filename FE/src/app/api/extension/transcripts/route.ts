@@ -1,5 +1,3 @@
-import { YtDlp } from "ytdlp-nodejs";
-import * as https from "https";
 import { NextRequest, NextResponse } from "next/server";
 
 interface TranscriptRequest {
@@ -12,92 +10,151 @@ interface TranscriptResult {
   error?: string;
 }
 
-function downloadFromUrl(url: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    https
-      .get(url, (response) => {
-        let data = "";
-
-        response.on("data", (chunk) => {
-          data += chunk;
-        });
-
-        response.on("end", () => {
-          resolve(data);
-        });
-      })
-      .on("error", (error) => {
-        reject(error);
-      });
-  });
-}
-
-function extractTextFromJson3(json3Data: any): string {
-  const transcriptTexts: string[] = [];
-
-  if (json3Data.events) {
-    for (const event of json3Data.events) {
-      if (event.segs) {
-        const eventText = event.segs
-          .map((seg: any) => seg.utf8 || "")
-          .join("")
-          .trim();
-
-        if (eventText) {
-          transcriptTexts.push(eventText);
-        }
-      }
-    }
-  }
-
-  // Join all text into a single string
-  return transcriptTexts.join(" ");
-}
-
 async function fetchSingleTranscript(
   videoId: string
 ): Promise<TranscriptResult> {
   try {
-    const ytdlp = new YtDlp();
+    console.log(`[Transcript API] Fetching transcript for ${videoId}...`);
+
+    // Step 1: Fetch the YouTube video page
     const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const response = await fetch(videoUrl, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+    });
 
-    console.log(`[Transcript API] Fetching metadata for ${videoId}...`);
-    const metadata: any = await ytdlp.getInfoAsync(videoUrl);
-
-    // Try English captions first (auto-generated or manual)
-    const subtitleInfo =
-      metadata.automatic_captions?.en || metadata.subtitles?.en;
-
-    if (!subtitleInfo) {
-      console.log(`[Transcript API] No English captions for ${videoId}`);
-      return { videoId, transcript: "", error: "No English captions" };
+    if (!response.ok) {
+      console.log(
+        `[Transcript API] Failed to fetch video page: ${response.status}`
+      );
+      return { videoId, transcript: "", error: `HTTP ${response.status}` };
     }
 
-    // Find the json3 format URL
-    const json3Subtitle = subtitleInfo.find((sub: any) => sub.ext === "json3");
+    const html = await response.text();
 
-    if (!json3Subtitle || !json3Subtitle.url) {
-      console.log(`[Transcript API] No json3 format for ${videoId}`);
-      return { videoId, transcript: "", error: "No json3 format available" };
-    }
-
-    console.log(`[Transcript API] Downloading transcript for ${videoId}...`);
-    const rawResponse = await downloadFromUrl(json3Subtitle.url);
-    const json3Data = JSON.parse(rawResponse);
-    const fullTranscript = extractTextFromJson3(json3Data);
-
-    // Limit to 1000 characters
-    const transcript = fullTranscript.slice(0, 1000);
-
-    console.log(
-      `[Transcript API] Got ${transcript.length} chars for ${videoId}`
+    // Step 2: Extract ytInitialPlayerResponse JSON
+    const playerMatch = html.match(
+      /var ytInitialPlayerResponse\s*=\s*(\{.+?\});(?:var|<\/script>)/s
     );
 
-    return { videoId, transcript };
+    if (!playerMatch) {
+      console.log(`[Transcript API] No player response for ${videoId}`);
+      return { videoId, transcript: "", error: "No player response" };
+    }
+
+    let playerData;
+    try {
+      playerData = JSON.parse(playerMatch[1]);
+    } catch {
+      console.log(
+        `[Transcript API] Failed to parse player response for ${videoId}`
+      );
+      return { videoId, transcript: "", error: "Parse error" };
+    }
+
+    // Step 3: Get caption tracks
+    const captionTracks =
+      playerData?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+
+    if (!captionTracks || captionTracks.length === 0) {
+      console.log(`[Transcript API] No captions for ${videoId}`);
+      return { videoId, transcript: "", error: "No captions" };
+    }
+
+    // Step 4: Find English track (prefer manual over auto-generated)
+    const track =
+      captionTracks.find(
+        (t: { languageCode?: string; kind?: string }) =>
+          t.languageCode?.startsWith("en") && t.kind !== "asr"
+      ) ||
+      captionTracks.find((t: { languageCode?: string }) =>
+        t.languageCode?.startsWith("en")
+      ) ||
+      captionTracks[0];
+
+    if (!track?.baseUrl) {
+      console.log(`[Transcript API] No baseUrl for ${videoId}`);
+      return { videoId, transcript: "", error: "No caption URL" };
+    }
+
+    console.log(
+      `[Transcript API] Found caption track for ${videoId}, fetching...`
+    );
+
+    // Step 5: Fetch the transcript (use baseUrl as-is, don't modify)
+    const transcriptRes = await fetch(track.baseUrl);
+
+    if (!transcriptRes.ok) {
+      console.log(
+        `[Transcript API] Transcript fetch failed: ${transcriptRes.status}`
+      );
+      return {
+        videoId,
+        transcript: "",
+        error: `Caption fetch ${transcriptRes.status}`,
+      };
+    }
+
+    const transcriptText = await transcriptRes.text();
+
+    // Step 6: Parse XML transcript
+    if (transcriptText.includes("<text")) {
+      const textMatches = transcriptText.match(/<text[^>]*>([^<]*)<\/text>/g);
+      if (textMatches && textMatches.length > 0) {
+        const texts = textMatches.map((m) =>
+          m
+            .replace(/<[^>]+>/g, "")
+            .replace(/&amp;/g, "&")
+            .replace(/&#39;/g, "'")
+            .replace(/&quot;/g, '"')
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/&#(\d+);/g, (_, code) =>
+              String.fromCharCode(parseInt(code))
+            )
+            .replace(/\n/g, " ")
+        );
+        const fullTranscript = texts.join(" ").trim();
+        const transcript = fullTranscript.slice(0, 1000);
+        console.log(
+          `[Transcript API] Got ${transcript.length} chars for ${videoId}`
+        );
+        return { videoId, transcript };
+      }
+    }
+
+    // Try JSON format as fallback
+    try {
+      const json3 = JSON.parse(transcriptText);
+      const texts: string[] = [];
+      if (json3.events) {
+        for (const event of json3.events) {
+          if (event.segs) {
+            const text = event.segs
+              .map((s: { utf8?: string }) => s.utf8 || "")
+              .join("")
+              .trim();
+            if (text) texts.push(text);
+          }
+        }
+      }
+      const fullTranscript = texts.join(" ");
+      const transcript = fullTranscript.slice(0, 1000);
+      console.log(
+        `[Transcript API] Got ${transcript.length} chars (JSON) for ${videoId}`
+      );
+      return { videoId, transcript };
+    } catch {
+      console.log(`[Transcript API] Failed to parse transcript for ${videoId}`);
+      return { videoId, transcript: "", error: "Parse failed" };
+    }
   } catch (error) {
     const errorMessage =
       error instanceof Error ? error.message : "Unknown error";
-    console.error(`[Transcript API] Failed for ${videoId}:`, errorMessage);
+    console.error(`[Transcript API] Error for ${videoId}:`, errorMessage);
     return { videoId, transcript: "", error: errorMessage };
   }
 }
